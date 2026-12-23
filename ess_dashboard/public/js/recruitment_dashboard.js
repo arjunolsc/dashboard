@@ -111,10 +111,11 @@
 		overview: null, updatedAt: null,
 		openings: { search: "", status: "Open", sort: "default", pastClose: 0, rows: null },
 		applicants: { search: "", stage: "", opening: "", aging: 0, page: 1, pageSize: 20, sort: "newest", allTime: 0, channel: "" },
-		interviews: { segment: "feedback" }, offers: { segment: "awaiting" }, onboarding: { segment: "active" },
+		interviews: { segment: "feedback" }, offers: { segment: "awaiting" }, onboarding: { segment: "active", search: "", createdBy: "" },
 	};
 	if (state.preset !== "custom" || !state.from) [state.from, state.to] = presetRange(state.preset);
 	if (!TABS.some(([k]) => k === state.tab)) state.tab = "overview";
+	const fresh = { on: false };  // Refresh / Apply ask the server for uncached overview numbers
 	const filterArgs = () => ({ filters: { from_date: state.from, to_date: state.to, company: state.company, department: state.department } });
 	const charts = {};
 	function chart(id, cfg) {
@@ -319,6 +320,7 @@
 		const done = () => btn.classList.remove("is-loading");
 		const fn = { overview: loadOverview, openings: loadOpenings, applicants: loadApplicants, interviews: loadInterviews,
 			offers: loadOffers, onboarding: loadOnboarding, analytics: loadAnalytics }[state.tab];
+		fresh.on = !!force;
 		if (!redrawOnly) main().innerHTML = skeleton();
 		Promise.resolve(fn()).then(() => { setUpdated(); done(); }).catch((e) => {
 			done();
@@ -327,7 +329,7 @@
 		});
 		// tab badges come from the overview counts
 		// (the overview tab sets them itself)
-		if (state.tab !== "overview" && (force || !state.tabCounts)) api("get_overview", filterArgs(), "counts").then(setTabCounts).catch(() => {});
+		if (state.tab !== "overview" && (force || !state.tabCounts)) api("get_overview", { ...filterArgs(), fresh: force ? 1 : 0 }, "counts").then(setTabCounts).catch(() => {});
 	}
 	document.addEventListener("click", (e) => { const r = e.target.closest("[data-retry]"); if (r) loadTab(true); });
 
@@ -359,7 +361,7 @@
 	const periodLabel = () => (PRESETS.find(([k]) => k === state.preset) || [0, "period"])[1].toLowerCase();
 
 	function loadOverview() {
-		return api("get_overview", filterArgs(), "overview").then((o) => {
+		return api("get_overview", { ...filterArgs(), fresh: fresh.on ? 1 : 0 }, "overview").then((o) => {
 			state.overview = o; setTabCounts(o);
 			const k = o.kpis, p = `${fmt(o.period.from, { day: "numeric", month: "short" })} – ${fmt(o.period.to, { day: "numeric", month: "short" })}`;
 			const kpis = [
@@ -462,7 +464,7 @@
 	function readiness(r) {
 		if (!r.docsMandatory) return badge(r.stage);
 		const pct = r.readiness || 0;
-		return `<span title="${r.docsReceived}/${r.docsMandatory} mandatory documents received"><span class="rd-progress"><span style="width:${pct}%;background:${pct === 100 ? "var(--good)" : pct >= 50 ? "var(--warn)" : "var(--bad)"}"></span></span><span class="rd-num">${pct}%</span></span>`;
+		return `<span title="${r.docsDone}/${r.docsMandatory} mandatory documents submitted (${r.docsReceived} verified by HR)"><span class="rd-progress"><span style="width:${pct}%;background:${pct === 100 ? "var(--good)" : pct >= 50 ? "var(--warn)" : "var(--bad)"}"></span></span><span class="rd-num">${pct}%</span></span>`;
 	}
 
 	// ── job openings ─────────────────────────────────────────────────────────
@@ -704,7 +706,7 @@
 
 	// ── onboarding ───────────────────────────────────────────────────────────
 	function loadOnboarding() {
-		return api("get_onboarding", { ...filterArgs(), segment: state.onboarding.segment }, "onboarding").then((d) => {
+		return api("get_onboarding", { ...filterArgs(), segment: state.onboarding.segment, created_by: state.onboarding.createdBy, search: state.onboarding.search }, "onboarding").then((d) => {
 			const seg = [["active", "In progress"], ["joining", "Joining in 30 days"], ["overdue", "Past joining date"], ["not_sent", "Link not sent"],
 				["expired", "Link expired"], ["documents", "Documents pending"], ["completed", "Completed"]];
 			const st = d.stageCounts;
@@ -722,22 +724,26 @@
 				<div class="rd-grid cols-2">
 					<section class="rd-card">
 						<div class="rd-toolbar"><div class="rd-seg" role="group" aria-label="Onboarding">${seg.map(([k, l]) =>
-							`<button data-seg="${k}" class="${state.onboarding.segment === k ? "is-active" : ""}">${l} <i>${d.counts[k] ?? ""}</i></button>`).join("")}</div></div>
+							`<button data-seg="${k}" class="${state.onboarding.segment === k ? "is-active" : ""}">${l} <i>${d.counts[k] ?? ""}</i></button>`).join("")}</div>
+							<select id="rd-onb-by" aria-label="Created by"><option value="">Created by: anyone</option>${(state.options.onboardingCreators || []).map((u) =>
+								`<option value="${esc(u.user)}" ${u.user === state.onboarding.createdBy ? "selected" : ""}>${esc(u.name)}</option>`).join("")}</select>
+							<input type="search" id="rd-onb-q" placeholder="Search name, ID, designation, department" value="${esc(state.onboarding.search)}" aria-label="Search onboarding"></div>
 						<div class="rd-table-wrap"><table class="rd-table"><thead><tr><th>CANDIDATE</th><th>JOINING</th><th>STAGE</th><th>DOCUMENTS</th>
-							<th>BGV</th><th>LINK SENT BY</th><th></th></tr></thead><tbody>
+							<th>BGV</th><th>CREATED BY</th><th>LINK SENT BY</th><th></th></tr></thead><tbody>
 							${d.rows.length ? d.rows.map((r) => `<tr onclick="location.href='${deskUrl("Employee Onboarding", r.name)}'">
 								<td><a class="rd-cell-title" href="${deskUrl("Employee Onboarding", r.name)}">${esc(r.employeeName)}</a>
 									<span class="rd-cell-sub">${esc([r.designation, r.department].filter(Boolean).join(" · "))}</span></td>
 								<td>${fmt(r.joining)}${r.daysToJoin != null && r.status !== "Completed" ? `<span class="rd-cell-sub" style="${r.daysToJoin < 0 ? "color:var(--bad)" : ""}">${r.daysToJoin < 0 ? `${-r.daysToJoin} d overdue` : r.daysToJoin === 0 ? "today" : `in ${r.daysToJoin} d`}</span>` : ""}</td>
 								<td>${badge(r.stage)}</td>
-								<td title="${esc(r.missing.join(", "))}">${readiness(r)}<span class="rd-cell-sub">${r.docsMandatory ? `${r.docsReceived}/${r.docsMandatory} received` : ""}</span></td>
+								<td title="${esc(r.missing.join(", "))}">${readiness(r)}<span class="rd-cell-sub">${r.docsMandatory ? `${r.docsDone}/${r.docsMandatory} submitted` : ""}</span></td>
 								<td>${r.bgv ? badge(r.bgv) : '<span class="rd-cell-sub">—</span>'}</td>
+									<td>${esc(r.createdBy || "—")}</td>
 								<td>${esc(r.owner || "—")}<span class="rd-cell-sub">${r.linkExpires && !r.submittedOn ? "expires " + fmt(r.linkExpires) : r.submittedOn ? "submitted " + fmt(r.submittedOn) : ""}</span></td>
 								<td>${rowMenu([["Open onboarding", deskUrl("Employee Onboarding", r.name)]]
 									.concat(r.applicant ? [["View candidate", deskUrl("Job Applicant", r.applicant)], ["Background verification", listUrl("Background Verification", { job_applicant: r.applicant })]] : [])
 									.concat(r.offer ? [["View job offer", deskUrl("Job Offer", r.offer)]] : [])
 									.concat(r.employee ? [["Employee record", deskUrl("Employee", r.employee)]] : []))}</td></tr>`).join("")
-								: `<tr><td colspan="7"><div class="rd-empty"><b>No onboarding cases in this view</b></div></td></tr>`}
+								: `<tr><td colspan="8"><div class="rd-empty"><b>No onboarding cases in this view</b></div></td></tr>`}
 						</tbody></table></div>
 						<div class="rd-pager">${n(d.total)} case(s) · Stage comes from the onboarding portal: link sent → candidate submitted → mandatory documents received by HR</div>
 					</section>
@@ -757,6 +763,10 @@
 					</div>
 				</div>`;
 			main().querySelectorAll("[data-seg]").forEach((b) => (b.onclick = () => { state.onboarding.segment = b.dataset.seg; loadTab(); }));
+			document.getElementById("rd-onb-by").onchange = (e) => { state.onboarding.createdBy = e.target.value; loadTab(); };
+			let t; const q = document.getElementById("rd-onb-q");
+			q.oninput = () => { clearTimeout(t); t = setTimeout(() => { state.onboarding.search = q.value.trim(); loadTab(false, false); }, 350); };
+			if (state.onboarding.search) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
 			main().querySelectorAll("tbody a, .rd-kebab").forEach((a) => a.addEventListener("click", (e) => e.stopPropagation()));
 		});
 	}
@@ -948,7 +958,8 @@
 	api("get_filter_options", {}, "options").then((o) => {
 		document.getElementById("rd-company").innerHTML = '<option value="">All companies</option>' + o.companies.map((c) => `<option ${c === state.company ? "selected" : ""}>${esc(c)}</option>`).join("");
 		document.getElementById("rd-dept").innerHTML = '<option value="">All departments</option>' + o.departments.map((c) => `<option ${c === state.department ? "selected" : ""}>${esc(c)}</option>`).join("");
-		document.getElementById("rd-user").textContent = o.user;
+		document.getElementById("rd-user").textContent = o.user; state.options.onboardingCreators = o.onboardingCreators;
+		if (state.tab === "onboarding") loadTab(false, true);
 	}).catch((e) => { if (!aborted(e)) main().innerHTML = errorBox(e.message, "overview"); });
 	if (location.hash.slice(1) !== state.tab) history.replaceState(null, "", "#" + state.tab);
 	loadTab(true);
