@@ -138,9 +138,21 @@ def _next_action(app, stage, info):
 
 # ── overview ─────────────────────────────────────────────────────────────────
 @frappe.whitelist()
-def get_overview(filters=None):
+def get_overview(filters=None, fresh=0):
 	_check_admin_access()
 	f = _filters(filters)
+	# the tab badges re-ask for this on every tab / filter change: serve a 60 s copy unless Refresh / Apply asked for fresh data
+	key = f"rd_overview:{f.from_date}:{f.to_date}:{f.get('company') or ''}:{f.get('department') or ''}"
+	if not cint(fresh):
+		hit = frappe.cache().get_value(key)
+		if hit:
+			return hit
+	out = _overview(f)
+	frappe.cache().set_value(key, out, expires_in_sec=60)
+	return out
+
+
+def _overview(f):
 	today = getdate(nowdate())
 	openings = _openings(f)
 	open_ops = [o for o in openings if o.status == "Open"]
@@ -149,7 +161,7 @@ def get_overview(filters=None):
 
 	period_apps = _applicants(f)
 	all_open_apps = _applicants(f, period=False, extra="and ja.status in ('Open', 'Replied', 'Hold')")
-	info = _stage_info([a.name for a in period_apps + all_open_apps])
+	info = _stage_info(list({a.name for a in period_apps + all_open_apps}))
 	period_stage = Counter(_stage(a, info) for a in period_apps)
 	open_stage = {a.name: _stage(a, info) for a in all_open_apps}
 	in_review = [a for a in all_open_apps if open_stage[a.name] == "In Review"]
@@ -551,8 +563,13 @@ def get_offers(filters=None, segment="awaiting"):
 
 
 # ── onboarding ───────────────────────────────────────────────────────────────
-def _onboarding_rows(f):
+def _onboarding_rows(f, period=False, created_by=None):
+	"""period=True limits to records created in the selected period (the Onboarding tab); the overview counts live cases."""
 	filters = {"docstatus": ["<", 2]}
+	if period:
+		filters["creation"] = ["between", [f.from_date, f.to_date]]
+	if created_by:
+		filters["owner"] = created_by
 	if f.get("company"):
 		filters["company"] = f.company
 	if f.get("department"):
@@ -560,9 +577,9 @@ def _onboarding_rows(f):
 	rows = frappe.get_all("Employee Onboarding", filters, ["name", "employee_name", "employee", "job_applicant", "job_offer",
 		"designation", "department", "company", "boarding_status", "date_of_joining", "boarding_begins_on", "docstatus",
 		"portal_access_key", "portal_link_sent_on", "portal_link_expires_on", "portal_link_sent_by", "portal_submitted_on",
-		"portal_documents_completed_on", "creation", "modified"])
+		"portal_documents_completed_on", "creation", "modified", "owner"])
 	names = [r.name for r in rows]
-	docs = defaultdict(lambda: {"mandatory": 0, "received": 0, "submitted": 0, "missing": []})
+	docs = defaultdict(lambda: {"mandatory": 0, "received": 0, "submitted": 0, "done": 0, "missing": []})
 	if names:
 		for c in frappe.get_all("Onboarding Checklist Item", {"parent": ["in", names], "parenttype": "Employee Onboarding"},
 				["parent", "document_type", "mandatory", "candidate_submitted", "hr_received"]):
@@ -570,6 +587,7 @@ def _onboarding_rows(f):
 			if c.mandatory:
 				d["mandatory"] += 1
 				d["received"] += cint(c.hr_received)
+				d["done"] += 1 if (c.hr_received or c.candidate_submitted) else 0  # progress: candidate sent it or HR has it
 				if not c.hr_received:
 					d["missing"].append(c.document_type)
 			d["submitted"] += cint(c.candidate_submitted)
@@ -581,7 +599,7 @@ def _onboarding_rows(f):
 				bgv[b.job_applicant] = b.status
 		for r in rows:
 			d = docs[r.name]
-			r.docs_mandatory, r.docs_received, r.docs_missing = d["mandatory"], d["received"], d["missing"]
+			r.docs_mandatory, r.docs_received, r.docs_missing, r.docs_done = d["mandatory"], d["received"], d["missing"], d["done"]
 			r.bgv = bgv.get(r.job_applicant)
 	return rows
 
@@ -601,25 +619,29 @@ def _onb_stage(o):
 
 def _onb_out(o):
 	today = getdate(nowdate())
-	readiness = round(100 * o.docs_received / o.docs_mandatory) if o.get("docs_mandatory") else None
+	readiness = round(100 * o.docs_done / o.docs_mandatory) if o.get("docs_mandatory") else None
 	return {"name": o.name, "employeeName": o.employee_name, "employee": o.employee, "applicant": o.job_applicant,
 		"offer": o.job_offer, "designation": o.designation, "department": o.department, "status": o.boarding_status,
 		"stage": _onb_stage(o), "joining": str(o.date_of_joining) if o.date_of_joining else None,
 		"daysToJoin": date_diff(o.date_of_joining, today) if o.date_of_joining else None,
-		"docsReceived": o.get("docs_received", 0), "docsMandatory": o.get("docs_mandatory", 0), "readiness": readiness,
+		"docsReceived": o.get("docs_received", 0), "docsDone": o.get("docs_done", 0), "docsMandatory": o.get("docs_mandatory", 0), "readiness": readiness,
 		"missing": (o.get("docs_missing") or [])[:6], "bgv": o.get("bgv"),
 		"owner": frappe.utils.get_fullname(o.portal_link_sent_by) if o.portal_link_sent_by else None,
 		"linkExpires": str(o.portal_link_expires_on)[:16] if o.portal_link_expires_on else None,
 		"submittedOn": str(o.portal_submitted_on)[:16] if o.portal_submitted_on else None,
-		"lastUpdated": str(o.modified)[:16]}
+		"createdBy": frappe.utils.get_fullname(o.owner) if o.owner else None, "lastUpdated": str(o.modified)[:16]}
 
 
 @frappe.whitelist()
-def get_onboarding(filters=None, segment="active"):
+def get_onboarding(filters=None, segment="active", created_by=None, search=None):
 	_check_admin_access()
 	f = _filters(filters)
 	today = getdate(nowdate())
-	rows = _onboarding_rows(f)
+	rows = _onboarding_rows(f, period=True, created_by=created_by or None)
+	q = (search or "").strip().lower()
+	if q:
+		keys = ("name", "employee_name", "employee", "designation", "department", "job_applicant", "job_offer")
+		rows = [o for o in rows if any(q in str(o.get(k) or "").lower() for k in keys)]
 	active = [o for o in rows if o.boarding_status != "Completed"]
 	seg = {
 		"active": lambda o: o.boarding_status != "Completed",
@@ -761,4 +783,6 @@ def get_filter_options():
 		"companies": frappe.get_all("Company", pluck="name", order_by="name"),
 		"departments": sorted({d for d in frappe.get_all("Job Opening", pluck="department") if d}),
 		"user": frappe.utils.get_fullname(frappe.session.user),
+		"onboardingCreators": sorted(({"user": u, "name": frappe.utils.get_fullname(u) or u}
+			for u in frappe.get_all("Employee Onboarding", pluck="owner", distinct=True) if u), key=lambda x: x["name"].lower()),
 	}
